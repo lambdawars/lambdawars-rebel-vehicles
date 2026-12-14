@@ -12,9 +12,10 @@ game files, units or modes are changed: everything here is new files.
 2. Copy the `lambdawars` folder from this repository into it. You should end up with:
    - `lambdawars/python/lwjeep/`
    - `lambdawars/python/autorun_once/lwjeep_load.py`
+   - `lambdawars/materials/models/gibs/airboat_broken_gibs/airboat001.vmt`
 3. Start the game, open a **sandbox** map, click **Units** and spawn **Rebel Jeep** or **Rebel Airboat**.
 
-To uninstall, delete the `lwjeep` folder and `lwjeep_load.py`.
+To uninstall, delete the `lwjeep` folder, `lwjeep_load.py` and `airboat001.vmt`.
 
 The loader runs in every game session and writes `lwjeep_load.log` in the `lambdawars` folder, so look there if
 the units are missing. In multiplayer, everyone needs the same files.
@@ -67,5 +68,6 @@ shooting and hitboxes use the real unit.
 
 ## Assets
 
-This repository contains only scripts. Models, sounds and effects are the ones that come with the game and are
-not included here.
+This repository contains only scripts and one small material file. The game does not ship a material for its
+wrecked airboat engine, so `airboat001.vmt` points that model at the airboat's own texture. Models, textures,
+sounds and effects are the ones that come with the game and are not included here.

@@ -78,6 +78,22 @@ class UnitLWAirboat(UnitLWJeep):
     grip = 0.0
     fits_turns = True               # slows down for a destination inside its turning circle
 
+    # Thrown when it blows up, one each and in this order (the jeep throws its wheels).
+    chunkmodelnames = [
+        'models/gibs/airboat_broken_engine.mdl',
+        'models/gibs/metal_gib1.mdl',
+        'models/gibs/metal_gib2.mdl',
+        'models/gibs/metal_gib4.mdl',
+    ]
+    gibsthrown = 0
+
+    def ThrowFlamingGib(self):
+        # The stock version picks a model at random, so offer it one at a time to get each part once.
+        parts = type(self).chunkmodelnames
+        self.chunkmodelnames = [parts[self.gibsthrown % len(parts)]]
+        self.gibsthrown += 1
+        super(UnitLWAirboat, self).ThrowFlamingGib()
+
     def MaxTurnRate(self, radius):
         return self.turn_rate       # steering comes from the fan, so speed makes no difference
 

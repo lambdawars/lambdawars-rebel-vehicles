@@ -1,0 +1,7 @@
+// Added for the Rebel Airboat: models/gibs/airboat_broken_engine.mdl asks for this material and the game
+// does not ship it, so the wreck drew as a missing texture. It uses the airboat's own texture.
+"VertexLitGeneric"
+{
+	"$basetexture" "Models/Airboat/Airboat001"
+	"$surfaceprop" "metal"
+}
