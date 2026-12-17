@@ -11,12 +11,13 @@ import random
 from srcbase import *
 from vmath import Vector, QAngle, AngleVectors, vec3_origin
 from entities import entity
-from fields import VectorField, IntegerField, FloatField
+from fields import VectorField, IntegerField, FloatField, StringField
 from unit_helper import UnitVehicleAnimState
-from core.abilities import AbilityTarget
+from core.abilities import AbilityTarget, AbilityBase
+from playermgr import ListAlliesOfOwnerNumber
 from wars_game.units.jeep import UnitJeep, UnitJeepAnimState, JeepInfo
 
-from lwjeep.visual import DRIVER_MODEL, STYLES
+from lwjeep.visual import DRIVER_MODEL, STYLES, NO_AIM
 
 if isclient:
     from lwjeep.visual import AddVisual, RemoveVisual
@@ -25,10 +26,12 @@ if isserver:
     from entities import CTakeDamageInfo, D_HT
     from entities import CBeam, CSprite, RenderMode_t, RenderFx_t
     from utils import UTIL_Remove, UTIL_TraceLine, trace_t, UTIL_EntitiesInSphere
-    from gameinterface import CPVSFilter, CPASAttenuationFilter
+    from gameinterface import CPVSFilter, CPASAttenuationFilter, CRecipientFilter
     from sound import CSoundEnvelopeController, CHAN_STATIC, ATTN_NORM
     from te import te
     from core.units import BehaviorGeneric, UnitBaseCombat
+    from utils import UTIL_FindPosition, FindPositionInfo, UTIL_DropToFloor
+    from wars_game.abilities.heal import NeedsHealing
 
 # ---- tuning -------------------------------------------------------------------------------------
 GUN_RANGE = 900.0
@@ -66,6 +69,15 @@ GUN_TURN_RATE = 200.0
 GUN_ALIGNED = 8.0           # may fire when this close to the target
 MUZZLE_GLOW = 'sprites/blueflare1.vmt'
 CRACKLE_BEAM = 'sprites/lgtning.vmt'
+
+
+# Carrying: select rebels and right click a car. "Unload" lets them out.
+CRASH_DAMAGE = 30.0         # taken by each rebel on board when the car is destroyed
+CARE_INTERVAL = 1.0         # how often medics and engineers on board do their work
+MEDIC_HEAL = 8              # health per second each medic gives one wounded ally
+MEDIC_ENERGY = 4.0          # energy that costs the medic per second
+MEDIC_REACH = 192.0         # allies on foot this close to the car can be healed too
+ENGINEER_REPAIR = 10        # vehicle health per second per engineer
 
 
 def AngleDelta(a, b):
@@ -164,6 +176,21 @@ class AbilityJeepRam(AbilityTarget):
             self.Completed()
 
 
+class AbilityLWVehicleUnload(AbilityBase):
+    name = 'lwvehicle_unload'
+    displayname = 'Unload'
+    description = 'Let everyone on board out next to the car.'
+    image_name = 'vgui/abilities/exit_building.vmt'
+    serveronly = True
+
+    def Init(self):
+        super(AbilityLWVehicleUnload, self).Init()
+        self.SelectGroupUnits()
+        for unit in self.units:
+            unit.UnGarrisonAll()
+        self.Completed()
+
+
 # ---- unit ---------------------------------------------------------------------------------------
 @entity('unit_lw_jeep', networked=True)
 class UnitLWJeep(UnitJeep):
@@ -205,6 +232,21 @@ class UnitLWJeep(UnitJeep):
     manualcharge = False
     chargeglow = None
     visual = None           # client only: the leaning body, see visual.py
+
+    garrisonable = True     # lets the rebels' boarding order target it
+    seat_count = 1
+    riders = None           # server: one slot per seat
+    nextcaretime = 0.0
+    passengers = IntegerField(value=0, networked=True)
+    # What clients draw in each seat: "model|weapon model", and the world yaw being aimed at.
+    seat0 = StringField(value='', networked=True)
+    seat1 = StringField(value='', networked=True)
+    seat2 = StringField(value='', networked=True)
+    seat3 = StringField(value='', networked=True)
+    aim0 = FloatField(value=NO_AIM, networked=True)
+    aim1 = FloatField(value=NO_AIM, networked=True)
+    aim2 = FloatField(value=NO_AIM, networked=True)
+    aim3 = FloatField(value=NO_AIM, networked=True)
 
     # Counted up so clients can rock the body when these happen.
     shotcount = IntegerField(value=0, networked=True)
@@ -366,6 +408,7 @@ class UnitLWJeep(UnitJeep):
             if not self.controllerplayer:
                 self.DampSlip()
             self.ReportMotion()
+            self.CarryRiders()
 
         def PerformLocomotionFacingOnly(self):
             # The stock version spins the unit on the spot. A jeep brakes to a stop instead.
@@ -477,11 +520,17 @@ class UnitLWJeep(UnitJeep):
 
         def UpdateOnRemove(self):
             self.StopChargeSound()
+            self.UnGarrisonAll()
             super(UnitLWJeep, self).UpdateOnRemove()
 
         def Event_Killed(self, info):
             self.StopChargeSound()
             self.chargefiretime = None
+            riders = self.Riders()
+            self.UnGarrisonAll()
+            attacker = info.GetAttacker()
+            for rider in riders:
+                rider.TakeDamage(CTakeDamageInfo(attacker, attacker, CRASH_DAMAGE, DMG_CRUSH))
             super(UnitLWJeep, self).Event_Killed(info)
 
         def UnitThink(self):
@@ -492,6 +541,9 @@ class UnitLWJeep(UnitJeep):
             self.UpdateGunAim()
             self.UpdateGunPose()
             self.ReportMotion()
+            self.CarryRiders()
+            self.UpdateSeatAims()
+            self.CareThink()
 
             if self.chargefiretime is not None and gpGlobals.curtime >= self.chargefiretime:
                 self.FireTauCharge()
@@ -503,6 +555,149 @@ class UnitLWJeep(UnitJeep):
                     self.EndBoost()
                 else:
                     self.RamThink()
+
+        # ---- passengers --------------------------------------------------------------------------
+        def Riders(self):
+            return [handle for handle in (self.riders or []) if handle]
+
+        def SeatPosition(self, seat):
+            seats = STYLES[self.visual_style].seats
+            offset = seats[min(seat, len(seats) - 1)]           # model: x = right, y = forward
+            rad = math.radians(self.GetAbsAngles().y)
+            forwardx, forwardy = math.cos(rad), math.sin(rad)
+            origin = self.GetAbsOrigin()
+            return Vector(origin.x + forwardx * offset.y + forwardy * offset.x,
+                          origin.y + forwardy * offset.y - forwardx * offset.x,
+                          origin.z + max(16.0, offset.z))
+
+        def GarrisonUnit(self, unit):
+            if self.riders is None:
+                self.riders = [None] * self.seat_count
+            handle = unit.GetHandle()
+            if handle in self.riders or not self.CanGarrisonUnit(unit):
+                return
+            for seat, rider in enumerate(self.riders):
+                if not rider:
+                    break
+            else:
+                return
+            self.riders[seat] = handle
+            self.passengers = len(self.Riders())
+
+            unit.locomotionfacingonly = True
+            unit.AddSolidFlags(FSOLID_NOT_SOLID)
+            unit.AddEffects(EF_NODRAW)
+            if unit.activeweapon:
+                unit.activeweapon.AddEffects(EF_NODRAW)
+            unit.SetCanBeSeen(False)
+            unit.lw_takedamage = unit.takedamage
+            unit.takedamage = 0             # splash damage cannot reach them
+            unit.lw_sensedistance = unit.senses.sensedistance
+            unit.senses.sensedistance = unit.senses.sensedistance + 128.0
+            # Auto-casting (a medic's heal, an engineer's repair) would make them hop out to do it on foot.
+            unit.lw_allowautocast = unit.AllowAutoCast
+            unit.AllowAutoCast = lambda: False
+            unit.navigator.StopMoving()
+            unit.garrisoned = True
+            unit.garrisoned_building = self.GetHandle()
+            unit.OnGarrisonedChanged()
+
+            weapon = unit.activeweapon
+            gun = weapon.GetModelName() if weapon else ''
+            setattr(self, 'seat%d' % seat, '%s|%s' % (unit.GetModelName(), gun or ''))
+            setattr(self, 'aim%d' % seat, NO_AIM)
+            self.CarryRiders()
+
+            players = list(unit.selected_by_players)
+            for player in players:
+                player.RemoveUnit(unit)
+            recipients = CRecipientFilter()
+            recipients.MakeReliable()
+            for player in players:
+                recipients.AddRecipient(player)
+            unit.SendEvent(recipients, unit.UNIT_DESELECT)
+            self.EmitSound('PropJeep.AmmoClose')
+
+        def UnGarrisonUnit(self, unit):
+            handle = unit.GetHandle()
+            if not self.riders or handle not in self.riders:
+                return
+            seat = self.riders.index(handle)
+            self.riders[seat] = None
+            self.passengers = len(self.Riders())
+            setattr(self, 'seat%d' % seat, '')
+            setattr(self, 'aim%d' % seat, NO_AIM)
+
+            unit.locomotionfacingonly = False
+            unit.RemoveSolidFlags(FSOLID_NOT_SOLID)
+            unit.RemoveEffects(EF_NODRAW)
+            if unit.activeweapon:
+                unit.activeweapon.RemoveEffects(EF_NODRAW)
+            unit.SetCanBeSeen(True)
+            unit.takedamage = unit.lw_takedamage
+            unit.senses.sensedistance = unit.lw_sensedistance
+            unit.AllowAutoCast = unit.lw_allowautocast
+            unit.garrisoned = False
+            unit.garrisoned_building = None
+            unit.OnGarrisonedChanged()
+
+            origin = self.GetAbsOrigin()
+            found = UTIL_FindPosition(FindPositionInfo(origin, unit.WorldAlignMins(), unit.WorldAlignMaxs(),
+                                                       80, 512))
+            position = found.position if found.success else origin
+            unit.SetAbsOrigin(position + Vector(0, 0, 24))
+            UTIL_DropToFloor(unit, MASK_NPCSOLID)
+            unit.ClearOrder(dispatchevent=True)
+
+        def UnGarrisonAll(self):
+            for handle in self.Riders():
+                self.UnGarrisonUnit(handle)
+
+        def CarryRiders(self):
+            for seat, handle in enumerate(self.riders or []):
+                if handle is None:
+                    continue
+                if not handle or not handle.IsAlive():
+                    self.riders[seat] = None
+                    self.passengers = len(self.Riders())
+                    setattr(self, 'seat%d' % seat, '')
+                    continue
+                handle.SetAbsOrigin(self.SeatPosition(seat))
+
+        def UpdateSeatAims(self):
+            for seat, rider in enumerate(self.riders or []):
+                yaw = NO_AIM
+                enemy = self.GetEnemyForGarrisonedUnit(rider) if rider else None
+                if enemy:
+                    delta = enemy.GetAbsOrigin() - rider.GetAbsOrigin()
+                    if delta.Length2D() <= rider.maxattackrange:
+                        yaw = round(math.degrees(math.atan2(delta.y, delta.x)) / 5.0) * 5.0
+                setattr(self, 'aim%d' % seat, yaw)
+
+        def CareThink(self):
+            """Medics on board heal wounded allies, engineers on board patch up the car."""
+            if gpGlobals.curtime < self.nextcaretime:
+                return
+            self.nextcaretime = gpGlobals.curtime + CARE_INTERVAL
+            riders = self.Riders()
+            for rider in riders:
+                abilities = rider.unitinfo.abilities.values()
+                if 'construct' in abilities and self.health < self.maxhealth:
+                    self.health = min(self.maxhealth, self.health + int(ENGINEER_REPAIR * CARE_INTERVAL))
+                    self.EmitSound('PropJeep.AmmoClose')
+                if 'heal' in abilities and rider.energy >= MEDIC_ENERGY:
+                    self.HealOne(rider, riders)
+
+        def HealOne(self, medic, riders):
+            nearby = [other for other in UTIL_EntitiesInSphere(128, self.GetAbsOrigin(), MEDIC_REACH, 0)
+                      if other and other.IsUnit() and not isinstance(other, UnitLWJeep)]
+            wounded = [other for other in riders + nearby if NeedsHealing(medic, other)[0]]
+            if not wounded:
+                return
+            patient = max(wounded, key=lambda other: other.maxhealth - other.health)
+            patient.health = min(patient.maxhealth, patient.health + int(MEDIC_HEAL * CARE_INTERVAL))
+            medic.energy = max(0, int(medic.energy - MEDIC_ENERGY * CARE_INTERVAL))
+            patient.EmitSound('HealthKit.Touch')
 
         # ---- gun ---------------------------------------------------------------------------------
         def UpdateGunAim(self):
@@ -781,6 +976,19 @@ class UnitLWJeep(UnitJeep):
                 self.visual = None
             super(UnitLWJeep, self).UpdateOnRemove()
 
+    # ---- boarding (the same calls a garrisonable building answers) -----------------------------------
+    def CanGarrisonUnit(self, unit):
+        if unit == self or not self.IsAlive() or self.passengers >= self.seat_count:
+            return False
+        if getattr(unit, 'garrisonable', False):
+            return False
+        return ListAlliesOfOwnerNumber(self.GetOwnerNumber()) == ListAlliesOfOwnerNumber(unit.GetOwnerNumber())
+
+    def GetEnemyForGarrisonedUnit(self, unit):
+        """Riders aim and fire with their own weapons, as they do from a bunker."""
+        enemy = unit.enemy
+        return enemy if enemy and unit.attacks else None
+
     def OnButtonsChanged(self, buttons, buttonschanged):
         # While driving, shift is the turbo (the stock handler uses it to show the mouse cursor).
         if isserver and buttonschanged & IN_SPEED and buttons & IN_SPEED \
@@ -792,7 +1000,7 @@ class LWJeepInfo(JeepInfo):
     name = 'unit_lw_jeep'
     cls_name = 'unit_lw_jeep'
     displayname = 'Rebel Jeep'
-    description = 'Fast scout buggy with a tau cannon. Can fire a charged shot and ram enemies.'
+    description = 'Fast scout buggy with a tau cannon. Can fire a charged shot, ram enemies and carry 1 rebel.'
     image_name = 'vgui/rebels/units/unit_rebel'
     health = 500
     maxspeed = 450
@@ -803,6 +1011,7 @@ class LWJeepInfo(JeepInfo):
     abilities = {
         0: 'lwjeep_taushot',
         1: 'lwjeep_ram',
+        2: 'lwvehicle_unload',
         8: 'attackmove',
         9: 'holdposition',
         10: 'patrol',

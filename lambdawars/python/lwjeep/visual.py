@@ -34,6 +34,11 @@ BOOST_SPEED = 550.0         # dust above this speed (only reached by boosting)
 
 DRIVER_MODEL = 'models/humans/group03/male_07.mdl'
 DRIVER_SEQUENCES = ('Sit_Chair', 'silo_sit')
+NO_AIM = -1000.0            # networked "this seat is not aiming"
+# Tried in order; the first the model has is used.
+AIM_SEQUENCES = {'smg1': ('crouch_aim_smg1', 'Crouch_idle_smg1', 'shoot_smg1'),
+                 'pistol': ('crouch_aim_pistol', 'Crouch_idle_pistol', 'shootp1'),
+                 'rifle': ('crouch_aim_smg1', 'crouch_aim_ar2', 'shoot_ar2')}
 WHEEL_TRAVEL = 14.6
 WHEEL_REST = 0.5
 
@@ -58,6 +63,20 @@ class JeepStyle(object):
     dust = True
     floats = False
     fan = False
+    seats = (Vector(17.0, -38.0, 20.0),)   # passengers, in the model (x = right, y = forward): the empty side
+
+
+class JalopyStyle(JeepStyle):
+    model = 'models/vehicle.mdl'
+    bodygroup = None                # no cannon
+    driver_offset = Vector(22.0, 0.0, -30.0)
+    poses = ('vehicle_steer', 'vehicle_wheel_fl_spin', 'vehicle_wheel_fr_spin', 'vehicle_wheel_rl_spin',
+             'vehicle_wheel_rr_spin')
+    wheels = (('fl', -39.0, 41.0), ('fr', 40.0, 42.0), ('rl', -31.0, -87.0), ('rr', 33.0, -88.0))
+    rear_lift = 100.0
+    # Where passengers sit, in the model (x = right, y = forward, z = up): beside the driver, then two in the
+    # back of the cab. The model's own seat points are not usable.
+    seats = (Vector(18.0, -9.0, 18.0), Vector(-17.0, -50.0, 16.0), Vector(17.0, -50.0, 16.0))
 
 
 class AirboatStyle(JeepStyle):
@@ -76,9 +95,10 @@ class AirboatStyle(JeepStyle):
     dust = False
     floats = True                   # drawn on the water surface, not the river bed
     fan = True
+    seats = ()
 
 
-STYLES = {'jeep': JeepStyle, 'airboat': AirboatStyle}
+STYLES = {'jeep': JeepStyle, 'airboat': AirboatStyle, 'jalopy': JalopyStyle}
 
 
 def Limit(value, low, high):
@@ -104,6 +124,7 @@ class JeepVisual(object):
         self.fanangle = 0.0
         self.body = None
         self.driver = None
+        self.riders = {}            # seat -> (what it shows, figure, gun)
         self.lean = Spring(STIFFNESS, DAMPING)      # positive = right side down
         self.nose = Spring(STIFFNESS, DAMPING)      # positive = nose up
         self.heave = Spring(300.0, 30.0)            # units up/down, only moved by hits
@@ -121,9 +142,10 @@ class JeepVisual(object):
         if not body.InitializeAsClientEntity(style.model, False):
             return False
         group = style.bodygroup
-        if not isinstance(group, int):
-            group = body.FindBodygroupByName(group)
-        body.SetBodygroup(group, 1)                 # the cannon
+        if group is not None:
+            if not isinstance(group, int):
+                group = body.FindBodygroupByName(group)
+            body.SetBodygroup(group, 1)             # the cannon
         PrecacheParticleSystem(DUST_EFFECT)
         self.body = body
         self.header = body.GetModelPtr()
@@ -149,6 +171,63 @@ class JeepVisual(object):
             driver.SetLocalAngles(style.driver_angles)
             self.driver = driver
         return True
+
+    def MakeRider(self, seat, info):
+        model, gunmodel = (info.split('|') + [''])[:2]
+        rider = CBaseAnimating()
+        if not rider.InitializeAsClientEntity(model, False):
+            return None
+        rider.SetParent(self.body)
+        rider.SetLocalOrigin(self.style.seats[seat])
+        gun = None
+        if gunmodel:
+            gun = CBaseAnimating()
+            if gun.InitializeAsClientEntity(gunmodel, False):
+                gun.SetParent(rider)
+                gun.AddEffects(EF_BONEMERGE)        # held in the figure's hands
+            else:
+                gun = None
+        return [info, rider, gun, None]
+
+    def RemoveRider(self, seat):
+        entry = self.riders.pop(seat, None)
+        if entry:
+            for entity in (entry[2], entry[1]):
+                if entity:
+                    entity.Remove()
+
+    def UpdateRiders(self, unit):
+        for seat in range(len(self.style.seats)):
+            info = getattr(unit, 'seat%d' % seat, '')
+            entry = self.riders.get(seat)
+            if entry and entry[0] != info:
+                self.RemoveRider(seat)
+                entry = None
+            if not info:
+                continue
+            if not entry:
+                entry = self.MakeRider(seat, info)
+                if not entry:
+                    continue
+                self.riders[seat] = entry
+            rider = entry[1]
+            aim = getattr(unit, 'aim%d' % seat, NO_AIM)
+            aiming = aim != NO_AIM
+            if aiming != entry[3]:
+                entry[3] = aiming
+                names = DRIVER_SEQUENCES
+                if aiming:
+                    gun = info.split('|')[-1]
+                    kind = 'pistol' if 'pistol' in gun else 'smg1' if 'smg' in gun else 'rifle'
+                    names = AIM_SEQUENCES[kind]
+                for name in names:
+                    sequence = rider.LookupSequence(name)
+                    if sequence >= 0:
+                        rider.ResetSequence(sequence)
+                        break
+            # The model faces its own +y, so 90 is straight ahead.
+            yaw = aim - unit.GetAbsAngles().y + 90.0 if aiming else 90.0
+            rider.SetLocalAngles(QAngle(0.0, yaw, 0.0))
 
     def Emit(self, key, wanted, position):
         """Keep one emitter running at position while wanted. These effects never end by themselves."""
@@ -183,6 +262,8 @@ class JeepVisual(object):
 
     def Destroy(self):
         self.StopDust()
+        for seat in list(self.riders):
+            self.RemoveRider(seat)
         for entity in (self.driver, self.body):
             if entity:
                 entity.Remove()
@@ -190,7 +271,10 @@ class JeepVisual(object):
         self.body = None
 
     def SetShown(self, shown):
-        for entity in (self.body, self.driver):
+        entities = [self.body, self.driver]
+        for entry in self.riders.values():
+            entities += entry[1:3]
+        for entity in entities:
             if not entity:
                 continue
             if shown:
@@ -243,6 +327,7 @@ class JeepVisual(object):
         unit.AddEffects(EF_NOSHADOW)
 
         shown = not unit.IsDormant() and unit.FOWShouldShow()
+        self.UpdateRiders(unit)
         self.SetShown(shown)
         if not shown:
             self.height = None

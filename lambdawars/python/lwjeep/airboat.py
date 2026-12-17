@@ -56,6 +56,8 @@ class LWAirboatAnimState(LWJeepAnimState):
 class UnitLWAirboat(UnitLWJeep):
     AnimStateClass = LWAirboatAnimState
     visual_style = 'airboat'
+    garrisonable = False
+    seat_count = 0
 
     gun_range = PULSE_RANGE
     gun_damage = PULSE_DAMAGE
